@@ -20,3 +20,8 @@ fi
 command -v starship >/dev/null 2>&1 && eval "$(starship init zsh)"
 
 export KUBECONFIG="$HOME/.kube/config"
+
+command -v kubie >/dev/null 2>&1 && source <(kubie generate-completion)
+
+# Machine-local secrets (not tracked by chezmoi)
+[ -f "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"
