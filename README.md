@@ -21,6 +21,7 @@ Personal dotfiles managed with [chezmoi](https://chezmoi.io) — covers shell co
 - `ripgrep` — fast file search
 - `bat` — better `cat`
 - `kubectl` — Kubernetes CLI
+- `kubie` — Kubernetes context/namespace switcher
 - `helm` — Kubernetes package manager
 - `cilium-cli` — Cilium cluster management
 - `cosign` — container image signing
