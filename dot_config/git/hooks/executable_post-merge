@@ -1,0 +1,9 @@
+#!/bin/sh
+# After a pull on the default branch, delete merged branches and worktrees.
+# Runs once in the background, then exits. Output: .git/tidy-last-run.txt
+command -v git-tidy >/dev/null 2>&1 || exit 0
+default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD) || exit 0
+[ "$(git branch --show-current)" = "${default#origin/}" ] || exit 0
+out=$(git rev-parse --git-common-dir)/tidy-last-run.txt
+nohup git-tidy --delete . >"$out" 2>&1 </dev/null &
+exit 0

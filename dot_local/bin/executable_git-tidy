@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""git tidy: delete local branches, and their worktrees, once their PR is merged.
+
+  git tidy [PATH ...]            dry run; PATH is a repo or a folder of repos
+  git tidy --delete [PATH ...]   actually delete
+
+A branch goes only if a GitHub PR from it was merged into the default branch,
+its local tip is exactly the commit that was merged, and it has no open PR.
+Its worktree goes only if it is unlocked, holds no uncommitted or valuable
+ignored files, has been idle for --days, and no process is running in it.
+Everything else is listed and kept. Deleted tips are logged in .git/tidy.log.
+"""
+import argparse, json, os, subprocess, sys, time
+
+# Ignored paths that a build or install recreates. Any other ignored file
+# (.env, terraform.tfstate, ...) keeps the worktree.
+REGENERABLE = {
+    "node_modules", ".next", ".turbo", ".venv", "venv", "__pycache__", "dist",
+    "build", "coverage", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+    ".cache", ".terraform", ".DS_Store", "next-env.d.ts", "test-results",
+    "playwright-report",
+}
+PR_LIMIT = 5000
+
+ENV = {k: v for k, v in os.environ.items()
+       if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX")}
+ENV["GIT_OPTIONAL_LOCKS"] = "0"  # status must not touch the index
+
+
+class Failed(Exception):
+    pass
+
+
+def run(cwd, *cmd):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, env=ENV, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, errors="surrogateescape")
+    except OSError as e:
+        raise Failed(str(e))
+    if p.returncode:
+        raise Failed((p.stderr.strip() or "%s failed" % cmd[0]).splitlines()[0])
+    return p.stdout
+
+
+def find_repos(paths):
+    seen = {}
+    for path in paths:
+        path = os.path.abspath(os.path.expanduser(path))
+        try:
+            candidates = [run(path, "git", "rev-parse", "--show-toplevel").strip()]
+        except Failed:
+            if not os.path.isdir(path):
+                sys.exit("git tidy: no such folder: " + path)
+            candidates = [e.path for e in sorted(os.scandir(path), key=lambda e: e.name)
+                          if os.path.exists(os.path.join(e.path, ".git"))]
+        for c in candidates:
+            try:
+                common = run(c, "git", "rev-parse", "--path-format=absolute",
+                             "--git-common-dir").strip()
+            except Failed as e:
+                print("%s: skipped, %s" % (c, e))
+                continue
+            seen.setdefault(os.path.realpath(common), c)
+    return seen
+
+
+def worktrees(repo):
+    out, cur = [], {}
+    for item in run(repo, "git", "worktree", "list", "--porcelain", "-z").split("\0"):
+        if not item:
+            if cur:
+                out.append(cur)
+            cur = {}
+            continue
+        key, _, val = item.partition(" ")
+        cur[key] = val or True
+    if cur:
+        out.append(cur)
+    return out  # the first is always the main one
+
+
+def process_cwds():
+    """Working folder of every process of ours, or None if we cannot tell."""
+    try:
+        p = subprocess.run(["lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fn"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                           errors="surrogateescape")
+    except OSError:
+        return None
+    return [l[1:] for l in p.stdout.splitlines() if l.startswith("n")] or None
+
+
+def worktree_blocker(wt, days, cwds):
+    """Why this linked worktree must stay, or None."""
+    path = wt["worktree"]
+    if "locked" in wt:
+        return "worktree is locked"
+    if not os.path.isdir(path):
+        return None  # already gone; only git's record of it is left
+    if not os.path.exists(os.path.join(path, ".git")):
+        return "worktree is broken (no .git file)"
+    if cwds is None:
+        return "cannot tell whether the worktree is in use"
+    real = os.path.realpath(path)
+    if any(os.path.realpath(c) == real or os.path.realpath(c).startswith(real + os.sep)
+           for c in cwds):
+        return "a process is running in the worktree"
+    changed = ignored = 0
+    for line in run(path, "git", "status", "--porcelain", "-z", "--ignored").split("\0"):
+        if line.startswith("!! "):
+            if not REGENERABLE & set(line[3:].rstrip("/").split("/")):
+                ignored += 1
+        elif line:
+            changed += 1
+    if changed:
+        return "worktree has uncommitted files"
+    if ignored:
+        return "worktree has ignored files that may matter"
+    gitdir = run(path, "git", "rev-parse", "--absolute-git-dir").strip()
+    files = [os.path.join(gitdir, f) for f in ("HEAD", "logs/HEAD")]
+    files += [os.path.join(path, f) for f in run(path, "git", "ls-files", "-z").split("\0") if f]
+    newest = 0
+    for f in files:
+        try:
+            newest = max(newest, os.lstat(f).st_mtime)
+        except OSError:
+            pass
+    if time.time() - newest < days * 86400:
+        return "worktree used in the last %g day(s)" % days
+    return None
+
+
+def branch_blocker(name, sha, prs, default):
+    mine = [p for p in prs if p["headRefName"] == name]
+    if not mine:
+        return "no PR"
+    opened = [p for p in mine if p["state"] == "OPEN"]
+    if opened:
+        return "PR #%d is open" % opened[0]["number"]
+    merged = [p for p in mine if p["state"] == "MERGED"]
+    if not merged:
+        return "PR #%d was closed without merging" % mine[0]["number"]
+    exact = [p for p in merged if p["headRefOid"] == sha]
+    if not exact:
+        return "tip differs from merged PR #%d" % merged[0]["number"]
+    if not any(p["baseRefName"] == default for p in exact):
+        return "PR #%d merged into %s, not %s" % (
+            exact[0]["number"], exact[0]["baseRefName"], default)
+    return None
+
+
+def tidy(common, repo, args, cwds):
+    print("\n== %s" % os.path.basename(
+        os.path.dirname(common) if common.endswith("/.git") else common))
+    if "github.com" not in run(repo, "git", "remote", "-v"):
+        print("  skipped: no GitHub remote")
+        return True
+    default = json.loads(run(repo, "gh", "repo", "view", "--json", "defaultBranchRef"))[
+        "defaultBranchRef"]["name"]
+    prs = json.loads(run(repo, "gh", "pr", "list", "--state", "all", "--limit", str(PR_LIMIT),
+                         "--json", "number,state,headRefName,headRefOid,baseRefName"))
+    trees = worktrees(repo)
+    by_branch = {}
+    for i, wt in enumerate(trees):
+        wt["main"] = i == 0
+        if isinstance(wt.get("branch"), str):
+            by_branch.setdefault(wt["branch"][len("refs/heads/"):], []).append(wt)
+
+    go, keep = [], []
+    for line in run(repo, "git", "for-each-ref", "refs/heads",
+                    "--format=%(objectname) %(refname)").splitlines():
+        sha, _, ref = line.partition(" ")
+        name = ref[len("refs/heads/"):]
+        if name == default:
+            continue
+        why = branch_blocker(name, sha, prs, default)
+        linked = by_branch.get(name, [])
+        if not why:
+            for wt in linked:
+                why = ("checked out in the main folder" if wt["main"]
+                       else worktree_blocker(wt, args.days, cwds))
+                if why:
+                    why = "merged, but " + why
+                    break
+        if why:
+            keep.append((why, name))
+        else:
+            go.append((name, sha, linked))
+
+    ok = True
+    print("  %s (%d)" % ("deleting" if args.delete else "would delete", len(go)))
+    for name, sha, linked in go:
+        extra = "".join("  + worktree " + wt["worktree"] for wt in linked)
+        try:
+            if args.delete:
+                if run(repo, "git", "rev-parse", "refs/heads/" + name).strip() != sha:
+                    raise Failed("it moved during the run")
+                with open(os.path.join(common, "tidy.log"), "a") as log:
+                    log.write("%s %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), sha, name))
+                for wt in linked:
+                    # No --force: git itself refuses if files changed meanwhile.
+                    run(trees[0]["worktree"], "git", "worktree", "remove", wt["worktree"])
+                run(trees[0]["worktree"], "git", "branch", "-D", "--", name)
+            print("    %s  %s%s" % (sha[:7], name, extra))
+        except Failed as e:
+            ok = False
+            print("    FAILED %s: %s" % (name, e))
+    print("  keeping (%d)" % len(keep))
+    for why, name in sorted(keep):
+        print("    %s  [%s]" % (name, why))
+    loose = [wt for wt in trees[1:] if "detached" in wt]
+    if loose:
+        print("  worktrees with no branch, kept (%d)" % len(loose))
+        for wt in loose:
+            print("    " + wt["worktree"])
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="git tidy", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("paths", nargs="*", default=["."], metavar="PATH")
+    ap.add_argument("--delete", action="store_true", help="delete; without it, only list")
+    ap.add_argument("--days", type=float, default=1, help="idle days before a worktree goes")
+    args = ap.parse_args()
+    cwds, ok = process_cwds(), True
+    for common, repo in find_repos(args.paths).items():
+        try:
+            ok = tidy(common, repo, args, cwds) and ok
+        except Failed as e:
+            ok = False
+            print("  skipped: %s" % e)
+    if not args.delete:
+        print("\nDry run: nothing was deleted. Add --delete to do it.")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
